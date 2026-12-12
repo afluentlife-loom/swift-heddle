@@ -18,7 +18,7 @@ final class FlatProgram: @unchecked Sendable {
     static let accept: Int32 = 0, char: Int32 = 1, epsilon: Int32 = 2, split: Int32 = 3,
                groupOpen: Int32 = 4, groupClose: Int32 = 5, assert: Int32 = 6, backref: Int32 = 7,
                loopEnter: Int32 = 8, loopBack: Int32 = 9, look: Int32 = 10, countInit: Int32 = 11,
-               countTop: Int32 = 12
+               countTop: Int32 = 12, groupReset: Int32 = 13
 
     let code: UnsafeMutableBufferPointer<Int32>
     /// per class (one a character instruction, in order): its ASCII
@@ -30,6 +30,9 @@ final class FlatProgram: @unchecked Sendable {
     let runs: UnsafeMutableBufferPointer<Int32>
     /// per countTop, at 4 × index: counter, min, max (-1 none), lazy
     let counted: UnsafeMutableBufferPointer<Int32>
+    /// the groups each groupReset clears, end to end: a groupReset state
+    /// holds its offset here and its count
+    let resets: UnsafeMutableBufferPointer<Int32>
     let anchors: [Node.Anchor]
     let looks: [Program.Look]
     let states: Int
@@ -67,6 +70,7 @@ final class FlatProgram: @unchecked Sendable {
         }
         var anchors: [Node.Anchor] = [], looks: [Program.Look] = []
         var counted: [Int32] = []
+        var resets: [Int32] = []
         for (i, inst) in program.insts.enumerated() {
             let at = 4 * i
             func put(_ op: Int32, _ a: Int, _ b: Int, _ c: Int = 0) {
@@ -83,6 +87,9 @@ final class FlatProgram: @unchecked Sendable {
                 anchors.append(kind)
                 put(FlatProgram.assert, anchors.count - 1, next)
             case .backref(let g, let next): put(FlatProgram.backref, g, next)
+            case .groupReset(let groups, let next):
+                put(FlatProgram.groupReset, resets.count, next, groups.count)
+                resets += groups.map { Int32($0) }
             case .loopEnter(let back, let next): put(FlatProgram.loopEnter, back, next, -1)
             case .loopBack(let split, let exit): put(FlatProgram.loopBack, split, exit)
             case .look(let look, let next):
@@ -120,7 +127,8 @@ final class FlatProgram: @unchecked Sendable {
         if let fault = FlatProgram.verify(code: code, states: states, start: program.start, runs: runs,
                                           counted: counted, classCount: classes.count, ascii: ascii,
                                           anchorCount: anchors.count, looks: looks,
-                                          groupCount: program.groupCount, counterCount: program.counterCount) {
+                                          groupCount: program.groupCount, counterCount: program.counterCount,
+                                          resets: resets) {
             // heddle's bug, unless the tests damaged it on purpose
             if tamper == nil { assertionFailure("a FlatProgram fails its verification: \(fault)") }
             return nil
@@ -136,6 +144,7 @@ final class FlatProgram: @unchecked Sendable {
         self.classes = classes
         self.runs = buffer(runs)
         self.counted = buffer(counted)
+        self.resets = buffer(resets)
         self.anchors = anchors
         self.looks = looks
 
@@ -146,7 +155,7 @@ final class FlatProgram: @unchecked Sendable {
 
     deinit {
         code.deallocate(); ascii.deallocate()
-        runs.deallocate(); counted.deallocate(); firstBytes?.deallocate()
+        runs.deallocate(); counted.deallocate(); resets.deallocate(); firstBytes?.deallocate()
     }
 
     /// Whether class `k` holds `c`.
@@ -163,7 +172,7 @@ final class FlatProgram: @unchecked Sendable {
     /// (WebAssembly's validation, the JVM's verifier): the first one broken,
     /// or nil. A failure is heddle's bug, never a pattern's.
     ///
-    /// - V1 every state's op is one of 0...12; the code has 4 × states cells.
+    /// - V1 every state's op is one of 0...13; the code has 4 × states cells.
     /// - V2 every state an op names (next, split's two, a loop's back, split
     ///   and exit, a count's body and exit, a look's bodies) is a state; the
     ///   start is a state.
@@ -177,9 +186,10 @@ final class FlatProgram: @unchecked Sendable {
     /// - V7 a run's class is a class, its flags 0 or 1, its exit a state.
     /// - V8 a count's counter is a counter, its info four cells in
     ///   `counted`, min not negative, max -1 (none) or at least min.
+    /// - V9 a group reset's groups are a span of `resets`, each 1...groupCount.
     static func verify(code: [Int32], states: Int, start: Int, runs: [Int32], counted: [Int32],
                        classCount: Int, ascii: [UInt64], anchorCount: Int, looks: [Program.Look],
-                       groupCount: Int, counterCount: Int) -> String? {
+                       groupCount: Int, counterCount: Int, resets: [Int32] = []) -> String? {
         func isState(_ x: Int32) -> Bool { x >= 0 && Int(x) < states }
         guard code.count == 4 * Swift.max(1, states) else { return "V1: code is \(code.count) cells for \(states) states" }
         guard states > 0, start >= 0, start < states else { return "V2: start \(start) of \(states)" }
@@ -235,6 +245,12 @@ final class FlatProgram: @unchecked Sendable {
                 guard counted[k + 1] >= 0, counted[k + 2] == -1 || counted[k + 2] >= counted[k + 1] else {
                     return "V8: \(at): bounds \(counted[k + 1]), \(counted[k + 2])"
                 }
+            case 13:
+                guard a >= 0, c >= 1, Int(a) + Int(c) <= resets.count else { return "V9: \(at): resets \(a), \(c)" }
+                for k in Int(a)..<Int(a + c) where resets[k] < 1 || Int(resets[k]) > groupCount {
+                    return "V9: \(at): group \(resets[k])"
+                }
+                guard isState(b) else { return "V2: \(at): next \(b)" }
             default: return "V1: \(at): no such op"
             }
         }
@@ -252,7 +268,7 @@ final class FlatProgram: @unchecked Sendable {
             case .assert(let kind, let next):
                 return kind == .lineStart || kind == .start ? true : holds(next)
             case .epsilon(let n), .loopExit(let n), .groupOpen(_, let n), .groupClose(_, let n),
-                 .loopEnter(_, let n), .countInit(_, let n):
+                 .groupReset(_, let n), .loopEnter(_, let n), .countInit(_, let n):
                 return holds(n)
             case .split(let a, let b): return holds(a) && holds(b)
             case .loopBack(let split, let exit): return holds(split) && holds(exit)
@@ -280,7 +296,7 @@ final class FlatProgram: @unchecked Sendable {
                 }
                 return true
             case .assert(_, let n), .epsilon(let n), .loopExit(let n), .groupOpen(_, let n),
-                 .groupClose(_, let n), .loopEnter(_, let n):
+                 .groupClose(_, let n), .groupReset(_, let n), .loopEnter(_, let n):
                 return walk(n)
             case .split(let a, let b): return walk(a) && walk(b)
             case .loopBack(let split, let exit): return walk(split) && walk(exit)
@@ -459,7 +475,8 @@ struct FastBacktracker {
     /// Why the unchecked reads are safe. From the verification, once per
     /// program (FlatProgram.verify): `code[4 * state ...]` by V1 and V2, as
     /// every state stored or pushed came from the code; a class by V3; slots
-    /// and opens by V4 (cells.slotCount = 2 × (groupCount + 1)); anchors and
+    /// and opens by V4 (cells.slotCount = 2 × (groupCount + 1)), and by V9
+    /// a reset's; anchors and
     /// looks by V5; loops[] by V2 and V6 (a cell a state); runs by V6 and V7;
     /// counts and counted by V8. From the input: `bytes[pos]` only after
     /// `pos < end`, and a scalar's length never runs past the end, the
@@ -560,10 +577,12 @@ struct FastBacktracker {
                 case 6: // assert
                     guard input.check(f.anchors[Int(code[at + 1])], at: pos, multiline: f.multiline) else { break path }
                     state = Int(code[at + 2])
-                case 7: // back-reference
+                case 7: // back-reference; to a group that captured nothing,
+                    // the zero-length string (F&O 3.1 §5.6.1.4)
                     let g = Int(code[at + 1])
                     let gs = slots[2 * g], ge = slots[2 * g + 1]
-                    guard gs >= 0, ge >= 0, let e = repeats(f, input, gs, ge, at: pos) else { break path }
+                    if gs < 0 || ge < 0 { state = Int(code[at + 2]); continue path }
+                    guard let e = repeats(f, input, gs, ge, at: pos) else { break path }
                     state = Int(code[at + 2]); pos = e
                 case 8: // loop enter
                     let r = Int(code[at + 3])
@@ -637,7 +656,20 @@ struct FastBacktracker {
                         counts[c] = n + 1
                         state = body
                     }
-                default: // 10, look
+                default: // 10, look; 13, group reset
+                    // the reset shares the look's case and runs out of line:
+                    // inline, its own case or this one, it cost the
+                    // back-reference rows ~9% (C16, C20), and so did a
+                    // never-reached placebo of it (plan-1054)
+                    if code[at] == 13 {
+                        // an iteration's start (%COMPILE-ITERATION), out of
+                        // line, as a look is
+                        w.sp = sp
+                        resetGroups(f, &w, from: Int(code[at + 1]), count: Int(code[at + 3]))
+                        sp = w.sp; stack = w.stack; cap = w.capacity
+                        state = Int(code[at + 2])
+                        continue path
+                    }
                     w.sp = sp; w.steps = steps
                     let held = try lookHolds(f, input, &w, f.looks[Int(code[at + 1])], at: pos, stepLimit: stepLimit)
                     sp = w.sp; steps = w.steps
@@ -649,6 +681,21 @@ struct FastBacktracker {
         }
         w.sp = base; w.steps = steps
         return steps < 0 ? -2 : -1
+    }
+
+    /// A group reset (op 13): clear the groups `f.resets[from..<from+count]`,
+    /// a slot frame (kind 1) pushed for each, so backtracking restores them.
+    @inline(never)
+    private static func resetGroups(_ f: FlatProgram, _ w: inout Work, from: Int, count: Int) {
+        let slots = w.cells.slots
+        for k in from..<from + count {
+            let g = Int(f.resets[k])
+            if w.sp + 4 > w.capacity { (w.stack, w.capacity) = w.cells.grow(w.capacity, w.sp + 4) }
+            w.stack[w.sp] = 1; w.stack[w.sp + 1] = g
+            w.stack[w.sp + 2] = slots[2 * g]; w.stack[w.sp + 3] = slots[2 * g + 1]
+            w.sp += 4
+            slots[2 * g] = -1; slots[2 * g + 1] = -1
+        }
     }
 
     @inline(__always)

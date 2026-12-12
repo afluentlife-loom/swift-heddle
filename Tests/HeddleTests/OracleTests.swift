@@ -107,9 +107,13 @@ func expectAgreement(_ name: String, warm: Bool = false) throws {
 @Test func oracleSuite() throws { try expectAgreement("suite") }
 @Test func oracleFuzz() throws { try expectAgreement("fuzz") }
 @Test func oracleFuzz40() throws { try expectAgreement("fuzz40") }
+/// A digit past ASCII where the grammar says [0-9] (`$٣`, `(a)\١`, `a{٣}`, …),
+/// beside its ASCII control; recorded with heddle cc753ed (plan-1053).
+@Test func oracleDigits() throws { try expectAgreement("digits") }
 
 // warm0: the same corpora with the search DFAs and one-pass answering
 @Test func oracleQT3Warm() throws { try expectAgreement("qt3", warm: true) }
 @Test func oracleSuiteWarm() throws { try expectAgreement("suite", warm: true) }
 @Test func oracleFuzzWarm() throws { try expectAgreement("fuzz", warm: true) }
 @Test func oracleFuzz40Warm() throws { try expectAgreement("fuzz40", warm: true) }
+@Test func oracleDigitsWarm() throws { try expectAgreement("digits", warm: true) }

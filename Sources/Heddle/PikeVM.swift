@@ -175,7 +175,7 @@ struct PikeVM: @unchecked Sendable {
             addThread(next, start: start, pos: pos, k: k, into: list)
             row[base] = oldStart
             row[base + 1] = oldEnd
-        case .backref, .look, .countInit, .countTop:
+        case .backref, .groupReset, .look, .countInit, .countTop:
             preconditionFailure("the Pike VM is not given back-references, look-arounds or counters")
         }
     }

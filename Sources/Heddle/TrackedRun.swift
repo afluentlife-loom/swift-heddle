@@ -154,7 +154,7 @@ struct TrackedRun {
             add(n, k: k, atStart: atStart, atEnd: atEnd)
             row[base] = oldStart
             row[base + 1] = oldEnd
-        case .backref, .look, .countInit, .countTop:
+        case .backref, .groupReset, .look, .countInit, .countTop:
             preconditionFailure("tracked runs are not given back-references, look-arounds or counters")
         }
     }

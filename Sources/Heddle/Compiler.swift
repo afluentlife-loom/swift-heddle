@@ -13,7 +13,16 @@ struct Program: Sendable {
         case groupOpen(Int, next: Int)
         case groupClose(Int, next: Int)
         case assert(Node.Anchor, next: Int)
+        /// A back-reference: what group N captured, or the zero-length
+        /// string when it captured nothing (F&O 3.1 §5.6.1.4, RX-BACKREF's
+        /// UNSET-EMPTY, which XPath's parser always sets).
         case backref(Int, next: Int)
+        /// An iteration's start: clear the captures of these groups, which a
+        /// back-reference inside the same repeated body names, so a capture
+        /// from an earlier iteration is nothing to it (%COMPILE-ITERATION's
+        /// GROUP-RESET). Only such patterns have one; a back-reference sends
+        /// them to the backtrackers, which undo it on backtracking.
+        case groupReset([Int], next: Int)
         /// COMPILE-UNBOUNDED-LOOP's three states, which carry PCRE's rule
         /// that an iteration matching nothing exits the loop.
         case loopEnter(back: Int, next: Int)
@@ -77,11 +86,17 @@ struct Compiler {
     /// unrolling would pass the state limit.
     private let counting: Bool
     private var counters = 0
+    /// Whether the pattern has a back-reference, so a repetition may need
+    /// its captures cleared (`iteration`): none, and no repetition's body is
+    /// searched for one, which cost every compile (R14 +6.6%, X9 +5.4%,
+    /// plan-1054's first race).
+    private let backreferences: Bool
 
-    private init(caseInsensitive: Bool, singleLine: Bool, counting: Bool) {
+    private init(caseInsensitive: Bool, singleLine: Bool, counting: Bool, backreferences: Bool = false) {
         self.caseInsensitive = caseInsensitive
         self.singleLine = singleLine
         self.counting = counting
+        self.backreferences = backreferences
     }
 
     /// The program for `ast`, which the caller has already read under the m
@@ -89,7 +104,8 @@ struct Compiler {
     static func compile(_ ast: Node, groupCount: Int, caseInsensitive: Bool,
                         multiline: Bool, singleLine: Bool) throws -> Program {
         var compiler = Compiler(caseInsensitive: caseInsensitive, singleLine: singleLine,
-                                counting: ast.stateEstimate() > Node.stateLimit)
+                                counting: ast.stateEstimate() > Node.stateLimit,
+                                backreferences: ast.hasBackreference)
         let fragment = compiler.compile(ast)
         let accept = compiler.emit(.accept)
         compiler.patch(fragment.accept, to: accept)
@@ -303,10 +319,44 @@ struct Compiler {
         let counter = counters
         counters += 1
         let accept = dangling()
-        let body = compile(bodyAST)
+        let body = iteration(bodyAST, resets: resets(bodyAST))
         let top = emit(.countTop(counter, min: min, max: max, lazy: lazy, body: body.start, exit: accept))
         patch(body.accept, to: top)
         return Fragment(start: emit(.countInit(counter, next: top)), accept: accept)
+    }
+
+    /// %COMPILE-ITERATION: `bodyAST` as ONE ITERATION of a repetition, every
+    /// copy and loop body `quantifier` builds. Where a back-reference in it
+    /// names a group in it, the iteration begins by clearing those groups'
+    /// captures: F&O 3.1 §5.6.1.4's "If no string has been matched by the Nth
+    /// capturing sub-expression" read per iteration, as QT3 perl-tests p303
+    /// reads it (`^((.)?a\2)+$` on "babadad", true for W3C bug 29253) and as
+    /// heddle 99120d6, Saxon and regexml answer.
+    private mutating func iteration(_ bodyAST: Node, resets: [Int]) -> Fragment {
+        let body = compile(bodyAST)
+        if resets.isEmpty { return body }
+        return Fragment(start: emit(.groupReset(resets, next: body.start)), accept: body.accept)
+    }
+
+    /// The groups a repetition of `body` clears each iteration: none, without
+    /// searching, when the pattern has no back-reference.
+    private func resets(_ body: Node) -> [Int] {
+        backreferences ? Compiler.iterationResets(body) : []
+    }
+
+    /// %ITERATION-RESETS: the groups inside `body` that a back-reference
+    /// inside `body` names, in order; none for nearly every pattern.
+    static func iterationResets(_ body: Node) -> [Int] {
+        var refs = Set<Int>(), groups = Set<Int>()
+        _ = body.contains { node in
+            switch node {
+            case .backref(let g): refs.insert(g)
+            case .group(let g, _, _): groups.insert(g)
+            default: break
+            }
+            return false
+        }
+        return refs.intersection(groups).sorted()
     }
 
     private mutating func optional(_ body: Fragment, lazy: Bool, exit: Int) -> Int {
@@ -320,25 +370,26 @@ struct Compiler {
             let s = dangling()
             return Fragment(start: s, accept: s)
         }
-        if min == 0 && max == nil { return unboundedLoop(compile(bodyAST), lazy: lazy, firstRequired: false) }
-        if min == 1 && max == nil { return unboundedLoop(compile(bodyAST), lazy: lazy, firstRequired: true) }
+        let resets = resets(bodyAST)
+        if min == 0 && max == nil { return unboundedLoop(iteration(bodyAST, resets: resets), lazy: lazy, firstRequired: false) }
+        if min == 1 && max == nil { return unboundedLoop(iteration(bodyAST, resets: resets), lazy: lazy, firstRequired: true) }
         if counting && (min > 1 || (max ?? 0) > 1) { return counted(bodyAST, min: min, max: max, lazy: lazy) }
         if min == 0 && max == 1 {
-            let body = compile(bodyAST)
+            let body = iteration(bodyAST, resets: resets)
             let accept = dangling()
             let split = optional(body, lazy: lazy, exit: accept)
             patch(body.accept, to: accept)
             return Fragment(start: split, accept: accept)
         }
         var fragments: [Fragment] = []
-        for _ in 0..<min { fragments.append(compile(bodyAST)) }
+        for _ in 0..<min { fragments.append(iteration(bodyAST, resets: resets)) }
         if let max {
             let optionalCount = max - min
             if optionalCount > 0 {
                 let exit = dangling()
                 var onward = exit
                 for _ in 0..<optionalCount {
-                    let body = compile(bodyAST)
+                    let body = iteration(bodyAST, resets: resets)
                     let split = optional(body, lazy: lazy, exit: exit)
                     patch(body.accept, to: onward)
                     onward = split
@@ -346,7 +397,7 @@ struct Compiler {
                 fragments.append(Fragment(start: onward, accept: exit))
             }
         } else {
-            fragments.append(unboundedLoop(compile(bodyAST), lazy: lazy, firstRequired: false))
+            fragments.append(unboundedLoop(iteration(bodyAST, resets: resets), lazy: lazy, firstRequired: false))
         }
         guard !fragments.isEmpty else {
             let s = dangling()

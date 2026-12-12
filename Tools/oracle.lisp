@@ -13,6 +13,17 @@
 ;;;;   fuzz.json   — heddle's own fuzzer's patterns and inputs (tests/fuzz.lisp)
 ;;;;   fuzz40.json — 4.0's constructs: look-arounds, \b, named groups, classes
 ;;;;                 with subtraction and properties, case pairs past ASCII
+;;;;   digits.json — a digit past ASCII where the grammar says [0-9]: `$٣',
+;;;;                 `(a)\١', `a{٣}' and kin, each beside its ASCII control
+;;;;                 (plan-1053; heddle reads them as the spec does from cc753ed)
+;;;; ORACLE_CORPORA, if set, names the corpora to write ("digits" or
+;;;; "qt3,suite"); unset, all five. The heddle loaded, its directory and its
+;;;; git HEAD are printed first: record with the heddle you mean.
+;;;; Oracle/PROVENANCE says which heddle wrote each corpus: a line a corpus,
+;;;; its name, heddle's git HEAD (with "-dirty" when that checkout had
+;;;; uncommitted changes) and the date, tab-separated. A run rewrites the
+;;;; lines of the corpora it writes and keeps the others. The tests never
+;;;; read it; the corpora stay bare JSON arrays (plan-1054).
 ;;;; Each case also says whether its pattern compiles under each dialect tier.
 ;;;; Offsets are UTF-8 byte offsets, as the Swift side reads them.
 
@@ -268,6 +279,45 @@
   (mapcar (lambda (c) (list (first c) (second c) (third c) nil))
           (read-json-string-array-of-arrays "Tools/suite-cases.json")))
 
+;;; The digits: Arabic-Indic one and three (U+0661, U+0663) where a
+;;; replacement's `$N', a back-reference or a quantifier's count is read, each
+;;; with the ASCII form it would be mistaken for.
+
+(defparameter +thirteen+ "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)(l)(m)")
+
+(defun digits-cases ()
+  (let* ((one (string (code-char #x661))) (three (string (code-char #x663)))
+         (abc13 "abcdefghijklm")
+         (a13 (make-string 13 :initial-element #\a))
+         (count-inputs (list "a" "aaa" "aaaa" a13 (concatenate 'string "a" three)))
+         (cases '()))
+    (flet ((add (pattern inputs &optional replacements)
+             (dolist (input inputs)
+               (push (list pattern "" input nil) cases)
+               (dolist (r replacements) (push (list pattern "" input r) cases)))))
+      ;; replacements: `$' then a digit, the group named and the next digit
+      (add "(b)" (list "abc") (list (concatenate 'string "$" three) "$3"
+                                     (concatenate 'string "$1" three) "$13"))
+      (add +thirteen+ (list abc13 (concatenate 'string abc13 three))
+           (list (concatenate 'string "$1" three) "$13" (concatenate 'string "$" three) "$3"))
+      ;; the same strings as patterns: `$' is an anchor there
+      (dolist (p (list (concatenate 'string "$" three) "$3" (concatenate 'string "$1" three) "$13"))
+        (add p (list "" "3" three "13" (concatenate 'string "1" three))))
+      ;; back-references
+      (add (concatenate 'string "(a)\\" one) (list "aa" (concatenate 'string "a" one)))
+      (add "(a)\\1" (list "aa" (concatenate 'string "a" one)))
+      (add (concatenate 'string +thirteen+ "\\1" three)
+           (list (concatenate 'string abc13 "a" three) (concatenate 'string abc13 "m") (concatenate 'string abc13 "a3")))
+      (add (concatenate 'string +thirteen+ "\\13")
+           (list (concatenate 'string abc13 "a" three) (concatenate 'string abc13 "m") (concatenate 'string abc13 "a3")))
+      ;; quantifier counts
+      (dolist (p (list (concatenate 'string "a{" three "}") "a{3}"
+                       (concatenate 'string "a{" three ",}") "a{3,}"
+                       (concatenate 'string "a{1," three "}") "a{1,3}"
+                       (concatenate 'string "a{1" three "}") "a{13}"))
+        (add p count-inputs)))
+    (nreverse cases)))
+
 (defun write-corpus (name cases)
   (let ((path (format nil "Tests/HeddleTests/Oracle/~a.json" name)))
     (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
@@ -279,8 +329,77 @@
       (format out "~%]~%"))
     (format t "~&~a: ~d cases~%" path (length cases))))
 
-(let ((heddle:*backtrack-step-limit* 1000000))
-  (write-corpus "qt3" (qt3-cases))
-  (write-corpus "suite" (suite-cases))
-  (write-corpus "fuzz" (fuzz-cases '(1 2 3 4 5) 400 4))
-  (write-corpus "fuzz40" (fuzz-40-cases '(1 2 3 4 5) 400 4)))
+(defun heddle-provenance ()
+  "The heddle loaded: its directory and that checkout's git HEAD."
+  (let ((dir (asdf:system-source-directory "heddle")))
+    (values dir
+            (string-trim '(#\Newline)
+                         (with-output-to-string (o)
+                           (sb-ext:run-program "/usr/bin/env" (list "git" "-C" (namestring dir) "rev-parse" "HEAD")
+                                               :output o :error nil))))))
+
+(defun heddle-dirty-p (dir)
+  "Whether the heddle checkout at DIR has uncommitted changes."
+  (plusp (length (string-trim '(#\Newline #\Space)
+                              (with-output-to-string (o)
+                                (sb-ext:run-program "/usr/bin/env"
+                                                    (list "git" "-C" (namestring dir) "status" "--porcelain"
+                                                          "--untracked-files=no")
+                                                    :output o :error nil))))))
+
+(defparameter *corpora* '("qt3" "suite" "fuzz" "fuzz40" "digits"))
+(defparameter *provenance-path* "Tests/HeddleTests/Oracle/PROVENANCE")
+
+(defun read-provenance ()
+  "The PROVENANCE lines there are, as (name . line)."
+  (with-open-file (in *provenance-path* :if-does-not-exist nil :external-format :utf-8)
+    (when in
+      (loop for line = (read-line in nil)
+            while line
+            for tab = (position #\Tab line)
+            when (and tab (not (char= (char line 0) #\#)))
+              collect (cons (subseq line 0 tab) line)))))
+
+(defun write-provenance (written head)
+  "Rewrite PROVENANCE: the corpora in WRITTEN recorded now with HEAD, the
+   others' lines as they were, in *CORPORA*'s order."
+  (let* ((old (read-provenance))
+         (date (multiple-value-bind (s m h day month year) (get-decoded-time)
+                 (declare (ignore s m h))
+                 (format nil "~4,'0d-~2,'0d-~2,'0d" year month day))))
+    (with-open-file (out *provenance-path* :direction :output :if-exists :supersede
+                                           :external-format :utf-8)
+      (format out "# corpus~cheddle HEAD~crecorded — written by Tools/oracle.lisp; the tests do not read it~%"
+              #\Tab #\Tab)
+      (dolist (name *corpora*)
+        (cond ((member name written :test #'string=)
+               (format out "~a~c~a~c~a~%" name #\Tab head #\Tab date))
+              ((assoc name old :test #'string=)
+               (format out "~a~%" (cdr (assoc name old :test #'string=)))))))
+    (format t "~&~a: ~{~a~^, ~} with ~a~%" *provenance-path* written head)))
+
+(defun wanted-p (name)
+  (let ((only (sb-ext:posix-getenv "ORACLE_CORPORA")))
+    (or (null only) (string= only "")
+        (loop for start = 0 then (1+ comma)
+              for comma = (position #\, only :start start)
+              thereis (string= name (string-trim " " (subseq only start comma)))
+              while comma))))
+
+(multiple-value-bind (dir head) (heddle-provenance)
+  (format t "~&heddle: ~a~%heddle HEAD: ~a~%" dir head)
+  (when (heddle-dirty-p dir)
+    (setf head (concatenate 'string head "-dirty"))
+    (format t "~&heddle has uncommitted changes: recorded as ~a~%" head))
+  (let ((heddle:*backtrack-step-limit* 1000000)
+        (written '()))
+    (flet ((corpus (name thunk)
+             (when (wanted-p name)
+               (write-corpus name (funcall thunk))
+               (push name written))))
+      (corpus "qt3" #'qt3-cases)
+      (corpus "suite" #'suite-cases)
+      (corpus "fuzz" (lambda () (fuzz-cases '(1 2 3 4 5) 400 4)))
+      (corpus "fuzz40" (lambda () (fuzz-40-cases '(1 2 3 4 5) 400 4)))
+      (corpus "digits" #'digits-cases))
+    (when written (write-provenance (reverse written) head))))

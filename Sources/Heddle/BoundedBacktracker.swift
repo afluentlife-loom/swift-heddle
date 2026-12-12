@@ -104,7 +104,7 @@ struct BoundedBacktracker {
                 if k > 0 { stack.append((exit, pos, k)) } else { stack.append((split, pos, 1)) }
             case .assert(let kind, let next):
                 if input.check(kind, at: pos, multiline: multiline) { stack.append((next, pos, k)) }
-            case .backref, .look, .countInit, .countTop:
+            case .backref, .groupReset, .look, .countInit, .countTop:
                 preconditionFailure("the bounded backtracker is not given back-references, look-arounds or counters")
             }
         }

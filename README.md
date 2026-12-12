@@ -26,6 +26,12 @@ XPDY0130, as swift-xml-vocabularies maps them).
   it, and F&O 4.0's additions (named groups, `\k<name>`, `\b` `\B`,
   look-arounds, the `c` flag), by tier: `RegexDialect.xpath20` to `.maximal`.
   Anything XPath does not have is refused.
+- **XPath's back-references, not Perl's:** a back-reference to a group that
+  captured nothing matches the zero-length string (F&O 3.1 §5.6.1.4), so
+  `(a)|\1` matches "x"; and in a repetition holding both the group and the
+  back-reference, a capture from an earlier iteration is nothing to a later
+  one, so `^((.)?a\2)+$` matches "babadad" (QT3 perl-tests p294, p295, p303;
+  heddle 0cc6c88, 99120d6).
 - **UTF-8 throughout:** a search reads the string's own bytes; positions are
   UTF-8 offsets.
 - **Engines, routed as heddle routes them** (`XPathRegex.routing` says which
@@ -72,7 +78,7 @@ algorithm, dialect or era; it was chosen over `linear-regex`, `treadle`,
 
 ## The oracle
 
-`Tools/oracle.lisp` records heddle's answers over four corpora and the
+`Tools/oracle.lisp` records heddle's answers over five corpora and the
 tests replay them (`Tests/HeddleTests/Oracle`):
 
 | corpus | cases | what |
@@ -81,9 +87,15 @@ tests replay them (`Tests/HeddleTests/Oracle`):
 | suite | 4,574 | the XSLT 3.0 suite's regex-syntax, -xslt20 and -classes patterns, up to 16 strings each |
 | fuzz | 8,000 | heddle's fuzzer's patterns and inputs, five seeds |
 | fuzz40 | 8,000 | 4.0's constructs, case pairs past ASCII, the x flag |
+| digits | 85 | a digit past ASCII where the grammar says [0-9] (`$٣`, `(a)\١`, `a{٣}`), beside its ASCII control |
 
 Each case compares: whether the pattern compiles under each tier, fn:matches,
 every match with its groups, fn:replace and fn:tokenize.
+
+The tool prints the heddle it loaded (directory and git HEAD) and writes
+`Oracle/PROVENANCE`: per corpus, the heddle HEAD that recorded it and the
+date. The tests do not read it. `ORACLE_CORPORA=digits` (or `qt3,suite`)
+records only those corpora and keeps the others' lines.
 
 ```sh
 python3 Tools/suite-cases.py ~/git/swift-xml-vocabularies/xslt30-test

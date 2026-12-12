@@ -214,7 +214,7 @@ struct SearchDFA {
             if k > 0 { add(exit, k: k, prev: prev, next: next) } else { add(split, k: 1, prev: prev, next: next) }
         case .assert(let a, let n):
             if holds(a, prev: prev, next: next) { add(n, k: k, prev: prev, next: next) }
-        case .backref, .look, .countInit, .countTop:
+        case .backref, .groupReset, .look, .countInit, .countTop:
             preconditionFailure("a search DFA is not given back-references, look-arounds or counters")
         }
     }

@@ -120,10 +120,22 @@ struct Backtracker {
                         state = split
                     }
                 case .backref(let g, let next):
+                    // a group that captured nothing: the zero-length string
+                    // (F&O 3.1 §5.6.1.4), where Perl's rule fails
                     let gs = slots[2 * g], ge = slots[2 * g + 1]
-                    guard gs >= 0, ge >= 0, let end = repeats(gs, ge, at: pos) else { break path }
+                    if gs < 0 || ge < 0 { state = next; continue path }
+                    guard let end = repeats(gs, ge, at: pos) else { break path }
                     state = next
                     pos = end
+                case .groupReset(let groups, let next):
+                    // an iteration's start: its back-references see none of
+                    // an earlier iteration's captures (%COMPILE-ITERATION)
+                    for g in groups {
+                        stack.append(.restoreSlot(group: g, start: slots[2 * g], end: slots[2 * g + 1]))
+                        slots[2 * g] = -1
+                        slots[2 * g + 1] = -1
+                    }
+                    state = next
                 case .countInit(let c, let next):
                     stack.append(.restoreCount(counter: c, value: counts[c]))
                     counts[c] = 0

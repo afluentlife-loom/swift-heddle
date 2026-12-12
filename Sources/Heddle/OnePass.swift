@@ -170,7 +170,7 @@ struct OnePass {
             add(n, k: k, prev: prev, next: next)
             row[base] = oldStart
             row[base + 1] = oldEnd
-        case .backref, .look, .countInit, .countTop:
+        case .backref, .groupReset, .look, .countInit, .countTop:
             preconditionFailure("one-pass is not given back-references, look-arounds or counters")
         }
     }
