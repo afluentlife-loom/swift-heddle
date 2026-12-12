@@ -99,15 +99,46 @@ public struct XPathRegexMatch: Sendable {
 }
 
 public struct XPathRegex: Sendable {
-    public let pattern: String
-    public let flags: XPathRegexFlags
-    public let dialect: RegexDialect
+    /// What a compile made, shared by every copy: copying a regex is one
+    /// retain. As a dozen stored arrays, a closure that captured the regex
+    /// copied them all, a retain and release each, whenever Swift did not
+    /// inline through it — and whether it did tipped on small changes
+    /// (stage B made R11 +157%, 2026-10-17). The tuning knobs stay values.
+    final class Core: Sendable {
+        let pattern: String
+        let flags: XPathRegexFlags
+        let dialect: RegexDialect
+        let groupCount: Int
+        let groupNames: [(name: String, group: Int)]
+        let routing: Routing
+        let program: Program
+        let anchored: Bool
+        let ast: Node
+        let literalGroups: LiteralGroups?
+        let trackedEligible: Bool
+        let scratch = ScratchPool()
+        let reverseProgram = LazyProgram()
+
+        init(pattern: String, flags: XPathRegexFlags, dialect: RegexDialect, groupCount: Int,
+             groupNames: [(name: String, group: Int)], routing: Routing, program: Program, anchored: Bool,
+             ast: Node, literalGroups: LiteralGroups?, trackedEligible: Bool) {
+            self.pattern = pattern; self.flags = flags; self.dialect = dialect; self.groupCount = groupCount
+            self.groupNames = groupNames; self.routing = routing; self.program = program
+            self.anchored = anchored; self.ast = ast; self.literalGroups = literalGroups
+            self.trackedEligible = trackedEligible
+        }
+    }
+    private let core: Core
+
+    public var pattern: String { core.pattern }
+    public var flags: XPathRegexFlags { core.flags }
+    public var dialect: RegexDialect { core.dialect }
     /// The number of capturing groups.
-    public let groupCount: Int
+    public var groupCount: Int { core.groupCount }
     /// 4.0's named groups: (name, group number).
-    public let groupNames: [(name: String, group: Int)]
+    public var groupNames: [(name: String, group: Int)] { core.groupNames }
     /// Which engine answers, and why (REGEX-ROUTING-INFO): reported, never silent.
-    public let routing: Routing
+    public var routing: Routing { core.routing }
 
     public enum Routing: Sendable, Equatable {
         /// The Pike VM: linear time.
@@ -123,16 +154,16 @@ public struct XPathRegex: Sendable {
         case captureZone
     }
 
-    let program: Program
-    let anchored: Bool
+    var program: Program { core.program }
+    var anchored: Bool { core.anchored }
     /// The pattern as compiled (under m, multiline's anchors), for the
     /// reversed program.
-    let ast: Node
+    var ast: Node { core.ast }
     /// Groups from where a literal is, when the pattern allows (LiteralGroups).
-    let literalGroups: LiteralGroups?
+    var literalGroups: LiteralGroups? { core.literalGroups }
     /// The spare scratch a search borrows (ScratchPool).
-    let scratch = ScratchPool()
-    let reverseProgram = LazyProgram()
+    var scratch: ScratchPool { core.scratch }
+    var reverseProgram: LazyProgram { core.reverseProgram }
     /// Whether searches may run on the search DFAs (*SEARCH-DFA-ENABLED*);
     /// false leaves them to the Pike VM, for comparing the two.
     public var searchDFAEnabled = true
@@ -150,7 +181,7 @@ public struct XPathRegex: Sendable {
     /// the seeded lists (*TRACKED-SEARCH-ENABLED*).
     public var trackedSearchEnabled = true
     /// Whether the program's asserts are all ones they read (`^`, `$`).
-    let trackedEligible: Bool
+    var trackedEligible: Bool { core.trackedEligible }
     /// Whether a match's groups may come from where its literal is
     /// (*LITERAL-GROUPS-ENABLED*).
     public var literalGroupsEnabled = true
@@ -171,29 +202,26 @@ public struct XPathRegex: Sendable {
 
     public init(_ pattern: String, flags: XPathRegexFlags = XPathRegexFlags(),
                 dialect: RegexDialect = .maximal) throws {
-        self.pattern = pattern
-        self.flags = flags
-        self.dialect = dialect
         let parsed = try Parser.parse(pattern, dialect: dialect, extended: flags.extended,
                                       quote: flags.literal, comments: flags.comments && !flags.literal)
-        groupCount = parsed.groupCount
-        groupNames = parsed.groupNames.map { (name: $0.0, group: $0.1) }
         let ast = flags.multiline ? parsed.ast.multiline() : parsed.ast
-        self.ast = ast
-        anchored = ast.isStartAnchored
-        program = try Compiler.compile(ast, groupCount: parsed.groupCount,
-                                       caseInsensitive: flags.caseInsensitive,
-                                       multiline: flags.multiline, singleLine: flags.dotAll)
+        let program = try Compiler.compile(ast, groupCount: parsed.groupCount,
+                                           caseInsensitive: flags.caseInsensitive,
+                                           multiline: flags.multiline, singleLine: flags.dotAll)
+        let routing: Routing
         if parsed.hasLookaround { routing = .lookaround }
         else if ast.hasBackreference { routing = .backreferences }
         else if program.counterCount > 0 { routing = .expansion }
         else if parsed.groupCount > 0 && XPathRegex.isCaptureZone(ast) { routing = .captureZone }
         else { routing = .linearTime }
-        trackedEligible = TrackedRun.eligible(program)
-        literalGroups = routing == .linearTime
+        let literalGroups = routing == .linearTime
             ? LiteralGroups.plan(ast, groupCount: parsed.groupCount, caseInsensitive: flags.caseInsensitive,
                                  singleLine: flags.dotAll)
             : nil
+        core = Core(pattern: pattern, flags: flags, dialect: dialect, groupCount: parsed.groupCount,
+                    groupNames: parsed.groupNames.map { (name: $0.0, group: $0.1) }, routing: routing,
+                    program: program, anchored: ast.isStartAnchored, ast: ast, literalGroups: literalGroups,
+                    trackedEligible: TrackedRun.eligible(program))
     }
 
     /// AST-CAPTURE-ZONE-P: a group inside a repeat whose body can match
@@ -217,8 +245,14 @@ public struct XPathRegex: Sendable {
     /// BODY with this regex's scratch pointed at INPUT: the pooled one, or a
     /// new one when another search holds it; put back after.
     private func withScratch<R>(_ input: Input, _ body: (inout Scratch) throws -> R) rethrows -> R {
+        // the closures read no more of self than they did before stage B: a
+        // larger one was no longer inlined through `use`, and captured the
+        // whole regex by copy, a dozen arrays retained and released a call
+        // (R11 +157%, 2026-10-17)
         try self.scratch.use({
-            Scratch(vm: PikeVM(program: program, input: input, captures: false), forward: nil, reverse: nil, onePass: nil, tracked: nil, trackedSearch: nil)
+            var made = Scratch(vm: PikeVM(program: program, input: input, captures: false), forward: nil, reverse: nil, onePass: nil, tracked: nil, trackedSearch: nil)
+            made.caps = program.blankGroups
+            return made
         }) { held in
             // warm at once for a long input, or after enough searching
             if !held.warm {
@@ -257,19 +291,21 @@ public struct XPathRegex: Sendable {
         return (s, e)
     }
 
-    /// The first match at or after the UTF-8 offset `from`: its span and,
-    /// when `captures`, per group number its (start, end) or -1s.
-    private func first(in input: Input, from: Int, captures: Bool, scratch: inout Scratch) throws -> (Int, Int, [Int])? {
+    /// The first match at or after the UTF-8 offset `from`: its span, and
+    /// whether its groups are in `scratch.caps` (per group number (start,
+    /// end) or -1s; written when `captures` and the pattern has groups).
+    private func first(in input: Input, from: Int, captures: Bool, scratch: inout Scratch) throws -> (Int, Int, Bool)? {
         if needsBacktracker && fastReady(&scratch) {
             guard let (s, e) = try scratch.fast!.firstExact(input, from: from, anchored: anchored,
                                                            stepLimit: backtrackStepLimit) else { return nil }
-            return (s, e, scratch.fast!.slots())
+            scratch.fast!.cellsRef().copySlots(into: &scratch.caps)
+            return (s, e, true)
         }
         if needsBacktracker {
             var engine = Backtracker(program: program, input: input, stepLimit: backtrackStepLimit)
             var pos = from
             while pos <= input.count {
-                if let end = try engine.match(at: pos) { return (pos, end, engine.slots) }
+                if let end = try engine.match(at: pos) { scratch.caps = engine.slots; return (pos, end, true) }
                 if anchored || pos == input.count { break }
                 pos += input.scalar(at: pos).length
             }
@@ -287,7 +323,8 @@ public struct XPathRegex: Sendable {
             case .match(let s, let e):
                 scratch.fastRuns += 1
                 if !anchored { note(&scratch, gap: s - from, length: e - s) }
-                return (s, e, scratch.fast!.slots())
+                scratch.fast!.cellsRef().copySlots(into: &scratch.caps)
+                return (s, e, true)
             case .none:
                 return nil
             case .gaveUp:
@@ -307,10 +344,10 @@ public struct XPathRegex: Sendable {
                 scratch.trackedSearch = TrackedRun(program: program, alphabet: scratch.forward!.alphabet, seeded: true)
             }
             let budget = 64 + 2 * (scratch.searchGaps + scratch.searchLens) / Swift.max(1, scratch.searchSeen)
-            switch scratch.trackedSearch!.search(input, from: from, budget: budget) {
-            case .match(let s, let e, let g):
+            switch scratch.trackedSearch!.search(input, from: from, budget: budget, into: &scratch.caps) {
+            case .match(let s, let e):
                 note(&scratch, gap: s - from, length: e - s)
-                return (s, e, g)
+                return (s, e, true)
             case .none:
                 return nil
             case .fallback(let gap):
@@ -321,7 +358,7 @@ public struct XPathRegex: Sendable {
         if dfaUsable(&scratch) {
             guard let (s, e) = dfaSpan(input, from: from, scratch: &scratch) else { return nil }
             if wantGroups && trackedSearchUsable(&scratch) { note(&scratch, gap: s - from, length: e - s) }
-            if !wantGroups { return (s, e, []) }
+            if !wantGroups { return (s, e, false) }
             return try groups(in: input, span: (s, e), scratch: &scratch)
         }
         if captures && routing == .captureZone {
@@ -331,7 +368,10 @@ public struct XPathRegex: Sendable {
         }
         scratch.vm.rebind(input, captures: wantGroups)
         guard let m = scratch.vm.search(from: from, anchored: anchored) else { return nil }
-        return (m.start, m.end, m.groups)
+        // the Pike VM, cold, makes its groups' array: kept as the scratch's
+        if m.groups.isEmpty { return (m.start, m.end, false) }
+        scratch.caps = m.groups
+        return (m.start, m.end, true)
     }
 
     /// Whether the budgeted backtracker may search: a pattern whose
@@ -388,47 +428,49 @@ public struct XPathRegex: Sendable {
     /// outside a capture zone is also the Pike VM's — or, when its bitmap
     /// would not fit, from the Pike VM pinned there (or, in a capture zone,
     /// the plain backtracker).
-    private func groups(in input: Input, span: (Int, Int), scratch: inout Scratch) throws -> (Int, Int, [Int]) {
+    private func groups(in input: Input, span: (Int, Int), scratch: inout Scratch) throws -> (Int, Int, Bool) {
         // from where the literal is, where the groups allow it
-        if literalGroupsEnabled, let plan = literalGroups, let g = plan.groups(input, span.0, span.1) {
-            return (span.0, span.1, g)
+        if literalGroupsEnabled, let plan = literalGroups, plan.groups(input, span.0, span.1, into: &scratch.caps) {
+            return (span.0, span.1, true)
         }
         // one-pass first, where its answer is the promised one (not in a
         // capture zone) and the DFAs have made an alphabet
         if onePassEnabled && routing != .captureZone, let alphabet = scratch.forward?.alphabet {
             if scratch.onePass == nil { scratch.onePass = OnePass(program: program, alphabet: alphabet) }
             let prev = scratch.forward!.kind(before: span.0, in: input)
-            if let m = scratch.onePass!.run(input, start: span.0, prev: prev) {
-                guard m.end == span.1 else {
-                    preconditionFailure("groups: one-pass pinned at \(span.0) ended at \(m.end), the span at \(span.1)")
+            if let end = scratch.onePass!.run(input, start: span.0, prev: prev, into: &scratch.caps) {
+                guard end == span.1 else {
+                    preconditionFailure("groups: one-pass pinned at \(span.0) ended at \(end), the span at \(span.1)")
                 }
-                return (span.0, m.end, m.groups)
+                return (span.0, end, true)
             }
         }
         // the cached thread lists, where two threads are alive
         if trackedEnabled && routing != .captureZone && trackedEligible, let alphabet = scratch.forward?.alphabet {
             if scratch.tracked == nil { scratch.tracked = TrackedRun(program: program, alphabet: alphabet) }
-            if let g = scratch.tracked!.run(input, start: span.0, end: span.1) { return (span.0, span.1, g) }
+            if scratch.tracked!.run(input, start: span.0, end: span.1, into: &scratch.caps) { return (span.0, span.1, true) }
         }
         let bounded = BoundedBacktracker(program: program, input: input)
         if boundedBacktrackerEnabled && bounded.fits(start: span.0, limit: span.1) {
-            guard let m = bounded.run(start: span.0, limit: span.1), m.end == span.1 else {
+            guard let end = bounded.run(start: span.0, limit: span.1, into: &scratch.caps), end == span.1 else {
                 preconditionFailure("groups: the bounded backtracker missed the span \(span.0)..<\(span.1)")
             }
-            return (span.0, m.end, m.groups)
+            return (span.0, end, true)
         }
         if routing == .captureZone {
             var engine = Backtracker(program: program, input: input, stepLimit: backtrackStepLimit)
             guard let end = try engine.match(at: span.0) else {
                 preconditionFailure("groups: the span \(span.0)..<\(span.1) has no backtracking match")
             }
-            return (span.0, end, engine.slots)
+            scratch.caps = engine.slots
+            return (span.0, end, true)
         }
         scratch.vm.rebind(input, captures: true)
         guard let m = scratch.vm.search(from: span.0, anchored: true), m.end == span.1 else {
             preconditionFailure("groups: the Pike VM pinned at \(span.0) missed the span's end \(span.1)")
         }
-        return (m.start, m.end, m.groups)
+        scratch.caps = m.groups
+        return (m.start, m.end, true)
     }
 
     /// fn:matches on the DFAs: the first place any match ends is enough.
@@ -449,12 +491,11 @@ public struct XPathRegex: Sendable {
     /// Write match `m` at `p` in MatchStore's layout: its span, then each
     /// group's (start, end), -1s for none.
     @inline(__always)
-    private func write(_ m: (Int, Int, [Int]), to p: UnsafeMutablePointer<Int>) {
+    private static func write(_ m: (Int, Int, Bool), _ caps: [Int], groupCount: Int, to p: UnsafeMutablePointer<Int>) {
         p[0] = m.0
         p[1] = m.1
-        let caps = m.2
         for n in stride(from: 1, through: groupCount, by: 1) {
-            let ok = 2 * n + 1 < caps.count && caps[2 * n] >= 0 && caps[2 * n + 1] >= 0
+            let ok = m.2 && 2 * n + 1 < caps.count && caps[2 * n] >= 0 && caps[2 * n + 1] >= 0
             p[2 * n] = ok ? caps[2 * n] : -1
             p[2 * n + 1] = ok ? caps[2 * n + 1] : -1
         }
@@ -482,7 +523,8 @@ public struct XPathRegex: Sendable {
     public func firstMatch(in s: String, fromUTF8 from: Int = 0) throws -> XPathRegexMatch? {
         try withInput(s) { input in try withScratch(input) { scratch in
             guard let m = try first(in: input, from: from, captures: true, scratch: &scratch) else { return nil }
-            let store = MatchStore.make(width: 2 * (groupCount + 1), count: 1) { write(m, to: $0) }
+            let g = groupCount
+            let store = MatchStore.make(width: 2 * (g + 1), count: 1) { Self.write(m, scratch.caps, groupCount: g, to: $0) }
             return XPathRegexMatch(store: store, index: 0)
         } }
     }
@@ -501,7 +543,10 @@ public struct XPathRegex: Sendable {
             while pos <= input.count, let m = try first(in: input, from: pos, captures: captures, scratch: &scratch) {
                 let at = flat.count
                 flat.append(contentsOf: repeatElement(0, count: width))
-                flat.withUnsafeMutableBufferPointer { write(m, to: $0.baseAddress! + at) }
+                // scratch.caps read in place: a copy held into the next search
+                // would make the engine's next write copy it
+                let g = groupCount
+                flat.withUnsafeMutableBufferPointer { Self.write(m, scratch.caps, groupCount: g, to: $0.baseAddress! + at) }
                 if m.0 == m.1 {
                     if m.1 >= input.count { break }
                     pos = m.1 + input.scalar(at: m.1).length

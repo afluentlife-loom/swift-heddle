@@ -6,6 +6,15 @@ import Testing
 /// groups and the same step limit; budgeted, the same answer whenever it
 /// answers; and through the API, allMatches with it and without.
 
+extension FastBacktracker {
+    /// The last match's groups as an array, for comparing.
+    mutating func slotsArray() -> [Int] {
+        var out = [Int](repeating: -1, count: 2 * (flat.groupCount + 1))
+        slots(into: &out)
+        return out
+    }
+}
+
 /// Backtracker's search from `from`, as XPathRegex.first ran it.
 private func reference(_ program: Program, _ input: Input, from: Int, anchored: Bool, limit: Int) -> String {
     var engine = Backtracker(program: program, input: input, stepLimit: limit)
@@ -55,7 +64,7 @@ private func eachCase(_ body: (XPathRegex, String) -> Void) throws {
                     let got: String
                     do {
                         if let (s, e) = try fast.firstExact(input, from: from, anchored: regex.anchored, stepLimit: limit) {
-                            got = "\(s)..<\(e) \(fast.slots())"
+                            got = "\(s)..<\(e) \(fast.slotsArray())"
                         } else { got = "none" }
                     } catch { got = "limit" }
                     asked += 1
@@ -86,7 +95,7 @@ private func eachCase(_ body: (XPathRegex, String) -> Void) throws {
                     asked += 1
                     let got: String
                     switch fast.firstBudgeted(input, from: from, anchored: regex.anchored, budget: budget) {
-                    case .match(let s, let e): got = "\(s)..<\(e) \(fast.slots())"
+                    case .match(let s, let e): got = "\(s)..<\(e) \(fast.slotsArray())"
                     case .none: got = "none"
                     case .gaveUp: continue
                     }

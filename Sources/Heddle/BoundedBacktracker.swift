@@ -42,12 +42,13 @@ struct BoundedBacktracker {
 
     /// The match pinned at `start`, consuming nothing past `limit` (a known
     /// match end; assertions still read the real end): its end, and per
-    /// group number its (start, end) or -1s. Nil when there is none.
+    /// group number its (start, end) or -1s written in `out`. Nil when
+    /// there is none.
     ///
     /// Cutting a route off at `limit` can only make it fail; the route that
     /// wins without the limit ends there, so it survives, and anything above
     /// it fails either way.
-    func run(start: Int, limit: Int) -> (end: Int, groups: [Int])? {
+    func run(start: Int, limit: Int, into out: inout [Int]) -> Int? {
         let n = program.insts.count
         let g = program.groupCount + 1
         var visited = [UInt64](repeating: 0, count: (n * stride * (limit - start + 1) + 63) / 64)
@@ -64,12 +65,16 @@ struct BoundedBacktracker {
             visited[bit >> 6] |= 1 << UInt64(bit & 63)
             switch program.insts[a] {
             case .accept:
-                var groups = program.blankGroups
-                for i in 1..<g where row[g + 2 * i] >= 0 {
-                    groups[2 * i] = row[g + 2 * i]
-                    groups[2 * i + 1] = row[g + 2 * i + 1]
+                for n in 1..<g {
+                    if row[g + 2 * n] >= 0 {
+                        out[2 * n] = row[g + 2 * n]
+                        out[2 * n + 1] = row[g + 2 * n + 1]
+                    } else {
+                        out[2 * n] = -1
+                        out[2 * n + 1] = -1
+                    }
                 }
-                return (pos, groups)
+                return pos
             case .char(let set, let next):
                 guard pos < limit else { continue }
                 let (c, length) = input.scalar(at: pos)

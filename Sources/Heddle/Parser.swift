@@ -178,14 +178,14 @@ struct Parser {
 
     private static func ascii(_ c: Character) -> UInt32 { c.unicodeScalars.first!.value }
 
-    /// SBCL's DIGIT-CHAR-P in radix 10: any Unicode decimal digit, not only
-    /// 0 to 9.
+    /// A grammar digit, 0 to 9 only: the replacement's `$N` (F&O 3.1
+    /// §5.6.4), a back-reference (`"\" [1-9][0-9]*`, F&O 3.1 §5.6.1) and a
+    /// quantifier's bounds (`[0-9]+`, XSD 1.1 Part 2) are all ASCII. Up to
+    /// 0.3.1 this was SBCL's DIGIT-CHAR-P in radix 10, as heddle reads them,
+    /// and took any Unicode decimal digit: `$٣` was group 3, `a{٣}` three
+    /// a's.
     static func digitValue(_ c: UInt32) -> Int? {
-        if c >= 0x30 && c <= 0x39 { return Int(c - 0x30) }
-        guard c >= 128, UnicodeClasses.categoryID(c) == 8,          // Nd
-              let scalar = Unicode.Scalar(c), let value = scalar.properties.numericValue
-        else { return nil }
-        return Int(value)
+        c >= 0x30 && c <= 0x39 ? Int(c - 0x30) : nil
     }
 
     // MARK: - Grammar

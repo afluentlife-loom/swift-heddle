@@ -347,10 +347,10 @@ struct TrackedRun {
     /// The groups of the match input[start, end), per group number its
     /// (start, end) or -1s — the Pike VM's, pinned at `start` — or nil when
     /// this engine is off or could not keep its states.
-    mutating func run(_ input: Input, start: Int, end: Int) -> [Int]? {
-        if off { return nil }
+    mutating func run(_ input: Input, start: Int, end: Int, into out: inout [Int]) -> Bool {
+        if off { return false }
         let t0 = initial(atStart: start == 0, atEnd: start == input.count)
-        guard t0 >= 0, !off else { return nil }
+        guard t0 >= 0, !off else { return false }
         // the rows, one set made over in place, moved out of the struct for
         // the run (a method handed one of the struct's own arrays inout made
         // Swift copy it at every character: G4 2.06 -> 8.5 ms, 2026-10-16)
@@ -366,25 +366,30 @@ struct TrackedRun {
         while pos < end {
             let (c, length) = input.scalar(at: pos)
             let t = transition(Int32(state), c, alphabet.classOf(c), last: pos + length == input.count)
-            if off || t < 0 { return nil }
+            if off || t < 0 { return false }
             step(Int(t), &lastT, &reps, rows: &rows, at: pos + length)
             state = Int(nextState[Int(t)])
             pos += length
         }
-        guard accepting[state] else { return nil }
+        guard accepting[state] else { return false }
         let base = (Int(entries[state]) - 1) * rowWidth
         let g = program.groupCount + 1
-        var groups = program.blankGroups
-        for n in 1..<g where rows[base + g + 2 * n] >= 0 {
-            groups[2 * n] = rows[base + g + 2 * n]
-            groups[2 * n + 1] = rows[base + g + 2 * n + 1]
+        for n in 1..<g {
+            if rows[base + g + 2 * n] >= 0 {
+                out[2 * n] = rows[base + g + 2 * n]
+                out[2 * n + 1] = rows[base + g + 2 * n + 1]
+            } else {
+                out[2 * n] = -1
+                out[2 * n + 1] = -1
+            }
         }
-        return groups
+        return true
     }
 
     /// What a seeded search found.
     enum Found {
-        case match(start: Int, end: Int, groups: [Int])
+        /// its groups written in the caller's `out`
+        case match(start: Int, end: Int)
         case none
         /// not answered here: no match within `budget` characters (a long gap,
         /// for the caller's sums), or the lists could not serve
@@ -394,7 +399,7 @@ struct TrackedRun {
     /// The leftmost-first match at or after `from` and its groups, in one
     /// pass (TRACKED-SEARCH). It is no way to cross text with no match in
     /// it: having read `budget` characters with none in hand it gives up.
-    mutating func search(_ input: Input, from: Int, budget: Int) -> Found {
+    mutating func search(_ input: Input, from: Int, budget: Int, into out: inout [Int]) -> Found {
         precondition(seeded)
         if off { return .fallback(gap: false) }
         let t0 = initial(atStart: from == 0, atEnd: from == input.count)
@@ -445,11 +450,15 @@ struct TrackedRun {
         }
         guard bestEnd >= 0 else { return .none }
         let g = program.groupCount + 1
-        var groups = program.blankGroups
-        for n in 1..<g where bestRow[g + 2 * n] >= 0 {
-            groups[2 * n] = bestRow[g + 2 * n]
-            groups[2 * n + 1] = bestRow[g + 2 * n + 1]
+        for n in 1..<g {
+            if bestRow[g + 2 * n] >= 0 {
+                out[2 * n] = bestRow[g + 2 * n]
+                out[2 * n + 1] = bestRow[g + 2 * n + 1]
+            } else {
+                out[2 * n] = -1
+                out[2 * n + 1] = -1
+            }
         }
-        return .match(start: bestStart, end: bestEnd, groups: groups)
+        return .match(start: bestStart, end: bestEnd)
     }
 }

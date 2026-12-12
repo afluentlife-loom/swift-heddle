@@ -247,11 +247,11 @@ struct OnePass {
 
     // MARK: - The run
 
-    /// The match pinned at `start` (its end, and per group number its
-    /// (start, end) or -1s), or nil when this input is not one-pass there
+    /// The match pinned at `start`: its end, and per group number its
+    /// (start, end) or -1s written in `out`; or nil when this input is not one-pass there
     /// (or one-pass is off): the caller then asks another engine. `prev` is
     /// the kind of the character before `start`.
-    mutating func run(_ input: Input, start: Int, prev startPrev: SearchDFA.Kind) -> (end: Int, groups: [Int])? {
+    mutating func run(_ input: Input, start: Int, prev startPrev: SearchDFA.Kind, into out: inout [Int]) -> Int? {
         if off { return nil }
         runs += 1
         if current.count != width {
@@ -311,15 +311,19 @@ struct OnePass {
         }
         guard bestEnd >= 0 else { return nil }
         let g = program.groupCount + 1
-        var groups = program.blankGroups
-        for n in 1..<g where bestRow[g + 2 * n] >= 0 {
-            groups[2 * n] = bestRow[g + 2 * n]
-            groups[2 * n + 1] = bestRow[g + 2 * n + 1]
+        for n in 1..<g {
+            if bestRow[g + 2 * n] >= 0 {
+                out[2 * n] = bestRow[g + 2 * n]
+                out[2 * n + 1] = bestRow[g + 2 * n + 1]
+            } else {
+                out[2 * n] = -1
+                out[2 * n + 1] = -1
+            }
         }
-        return (bestEnd, groups)
+        return bestEnd
     }
 
-    private mutating func fallback() -> (end: Int, groups: [Int])? {
+    private mutating func fallback() -> Int? {
         fallbacks += 1
         if runs <= OnePass.probeRuns && fallbacks >= OnePass.maxFallbacks { off = true }
         return nil

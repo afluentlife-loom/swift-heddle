@@ -316,6 +316,12 @@ final class Cells {
         counts = .allocate(capacity: Swift.max(1, counters)); counts.initialize(repeating: 0, count: Swift.max(1, counters))
     }
 
+    /// The last match's captures, per group number (start, end) or -1s.
+    func copySlots(into out: inout [Int]) {
+        let slots = self.slots, n = slotCount
+        out.withUnsafeMutableBufferPointer { $0.baseAddress!.update(from: slots, count: n) }
+    }
+
     /// The frames' storage of `capacity` cells, now with room for `needed`,
     /// the frames kept: the new storage and its room.
     func grow(_ capacity: Int, _ needed: Int) -> (UnsafeMutablePointer<Int>, Int) {
@@ -351,8 +357,6 @@ struct FastBacktracker {
         var capacity = Cells.firstCapacity
         // captures saved for look-arounds
         var saves: [Int] = []
-        // the last match's groups, as first() hands them on
-        var out: [Int]
         var steps = 0
         var budgeted = false
         /// the frames' height
@@ -367,17 +371,19 @@ struct FastBacktracker {
         guard let flat = FlatProgram(program) else { return nil }
         self.flat = flat
         let cells = Cells(groups: flat.groupCount, states: flat.states, counters: flat.counterCount)
-        work = Work(cells: cells, stack: cells.first, out: program.blankGroups)
+        work = Work(cells: cells, stack: cells.first)
     }
 
-    /// The captures of the last match, per group number (start, end) or -1s.
-    /// Its array is the same from match to match, written in place while
-    /// no caller still holds it.
-    mutating func slots() -> [Int] {
-        let cells = work.cells
-        work.out.withUnsafeMutableBufferPointer { $0.baseAddress!.update(from: cells.slots, count: cells.slotCount) }
-        return work.out
-    }
+    /// The captures of the last match, per group number (start, end) or
+    /// -1s, written in `out` (2 × (groupCount + 1) cells).
+    mutating func slots(into out: inout [Int]) { work.cells.copySlots(into: &out) }
+
+    /// The cells, to read the last match's captures from (Cells.copySlots)
+    /// without holding this engine: `scratch.fast!.slots(into:
+    /// &scratch.caps)` is two overlapping accesses to the scratch, which
+    /// Swift settled by copying (8% of R12). Mutating, as a plain getter
+    /// read through an optional copies the struct.
+    mutating func cellsRef() -> Cells { work.cells }
 
     /// Backtracker's search, exactly: each start from `from` in turn, steps
     /// counted across them all, past `stepLimit` an error.

@@ -17,8 +17,6 @@ struct LiteralGroups: Sendable {
     let prefixGroup: Int?
     let suffixGroup: Int?
     let groupCount: Int
-    /// 2 × (groupCount + 1) -1s, copied per match (Program.blankGroups)
-    let blankGroups: [Int]
 
     /// The plan for `ast`, or nil when its groups do not follow from a
     /// literal. Case-insensitive patterns are declined: the search is exact.
@@ -72,14 +70,12 @@ struct LiteralGroups: Sendable {
         let first = Array(String(Unicode.Scalar(c)!).utf8)
         let length = run.reduce(0) { $0 + String(Unicode.Scalar($1)!).utf8.count }
         return LiteralGroups(first: first, literalLength: length, fromLast: fromLast, outer: outer,
-                             prefixGroup: prefixGroup, suffixGroup: suffixGroup, groupCount: groupCount,
-                             blankGroups: groupCount < Program.blanks.count ? Program.blanks[groupCount].0
-                                 : [Int](repeating: -1, count: 2 * (groupCount + 1)))
+                             prefixGroup: prefixGroup, suffixGroup: suffixGroup, groupCount: groupCount)
     }
 
     /// The groups of the match input[s, e), per group number (start, end) or
     /// -1s; nil when the literal is not there (it always is, in a match).
-    func groups(_ input: Input, _ s: Int, _ e: Int) -> [Int]? {
+    func groups(_ input: Input, _ s: Int, _ e: Int, into out: inout [Int]) -> Bool {
         let bytes = input.bytes
         let n = first.count
         func at(_ i: Int) -> Bool {
@@ -94,11 +90,14 @@ struct LiteralGroups: Sendable {
             var i = s
             while i + n <= e { if at(i) { found = i; break }; i += 1 }
         }
-        guard found >= 0 else { return nil }
-        var groups = blankGroups
-        for g in outer { groups[2 * g] = s; groups[2 * g + 1] = e }
-        if let g = prefixGroup { groups[2 * g] = s; groups[2 * g + 1] = found }
-        if let g = suffixGroup { groups[2 * g] = found + literalLength; groups[2 * g + 1] = e }
-        return groups
+        guard found >= 0 else { return false }
+        // every group is outer, the prefix's or the rest's (plan's guard),
+        // so each is written below; cleared first all the same, in case a
+        // plan ever leaves one out (the out array is the last match's)
+        for i in 2..<out.count { out[i] = -1 }
+        for g in outer { out[2 * g] = s; out[2 * g + 1] = e }
+        if let g = prefixGroup { out[2 * g] = s; out[2 * g + 1] = found }
+        if let g = suffixGroup { out[2 * g] = found + literalLength; out[2 * g + 1] = e }
+        return true
     }
 }

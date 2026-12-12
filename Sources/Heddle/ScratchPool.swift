@@ -26,6 +26,10 @@ struct Scratch: @unchecked Sendable {
     var warm = false
     /// allMatches' matches as they are found, MatchStore's layout
     var flat: [Int] = []
+    /// The groups of the match first() last found, per group number
+    /// (start, end) or -1s: every engine writes them here, none makes an
+    /// array a match (stage B).
+    var caps: [Int] = []
     /// The backtracker on the flat program, and its probe: budgeted
     /// searches, those that gave up, and off once they mostly did.
     var fast: FastBacktracker? = nil
